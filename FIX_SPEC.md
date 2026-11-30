@@ -1,6 +1,6 @@
 # FIX Exchange Simulator — Protocol Specification
 
-**Protocol Version**: FIX 4.4  
+**Protocol Version**: FIX 4.2 (`BeginString=FIX.4.2`, QuickFIX/J `FIX42.xml` data dictionary)  
 **Transport**: TCP/IP (plain socket, no SSL)  
 **Default Port**: 9876  
 **Encoding**: ASCII  
@@ -47,8 +47,8 @@ The simulator acts as a **FIX acceptor** (server). Clients initiate the TCP conn
 | Parameter | Value |
 |---|---|
 | Role | Acceptor |
-| Protocol | FIX 4.4 |
-| BeginString (tag 8) | `FIX.4.4` |
+| Protocol | FIX 4.2 |
+| BeginString (tag 8) | `FIX.4.2` |
 | SenderCompID (tag 49) | `EXCHANGE` |
 | TargetCompID (tag 56) | Any — dynamic session acceptance |
 | Port | `9876` (configurable in `server.cfg`) |
@@ -59,7 +59,7 @@ The simulator acts as a **FIX acceptor** (server). Clients initiate the TCP conn
 
 - Sequence numbers are **persisted** per session to the `store/` directory.
 - `ResetOnLogon=N` by default: sequence state is preserved across reconnections.
-- A client may send `ResendRequest (2)` after reconnect; the server will replay stored outbound messages from `FileLogFactory` for the requested range.
+- A client may send `ResendRequest (2)` after reconnect; the server will replay stored outbound messages from the QuickFIX/J message store (`store/`) for the requested range.
 - To perform a hard reset, delete the corresponding files in `store/` or configure `ResetOnLogon=Y` in `server.cfg`.
 
 ### 1.3 Session Restore Flow
@@ -86,7 +86,7 @@ All FIX messages include the standard header and trailer.
 
 | Tag | Field | Req | Notes |
 |---|---|---|---|
-| 8 | BeginString | Y | Must be `FIX.4.4` |
+| 8 | BeginString | Y | Must be `FIX.4.2` |
 | 9 | BodyLength | Y | Length in bytes; set automatically |
 | 35 | MsgType | Y | See individual message descriptions |
 | 49 | SenderCompID | Y | Client sets its own ID |
@@ -172,11 +172,12 @@ Submit a new order.
 | 55 | Symbol | Y | Instrument symbol | Must be in `instruments.yml`; unknown symbol → Reject |
 | 54 | Side | Y | `1` (Buy), `2` (Sell) | Other values → Reject |
 | 40 | OrdType | Y | `1`, `2`, `3`, `4` | See [Order Types](#16-order-types) |
-| 38 | OrderQty | Y | > 0, integer | Fractional quantities are truncated |
-| 44 | Price | C | Decimal > 0 | **Required** for `OrdType=2` (LIMIT) and `OrdType=4` (STOP LIMIT) |
-| 99 | StopPx | C | Decimal > 0 | **Required** for `OrdType=3` (STOP) and `OrdType=4` (STOP LIMIT) |
+| 21 | HandlInst | Y | Any value allowed by FIX 4.2 | Required by the FIX 4.2 dictionary; a message without it is rejected at session level. Not used otherwise. |
+| 38 | OrderQty | Y | Positive whole number, multiple of the instrument's `lotSize` | Optional in the FIX 4.2 dictionary, but the simulator needs it: without it the order gets no response. Fractional, zero or negative quantities → Reject (see [§21.1](#211-order-rejected-executionreport-exectype8)) |
+| 44 | Price | C | Decimal > 0, multiple of the instrument's `tickSize` | **Required** for `OrdType=2` (LIMIT) and `OrdType=4` (STOP LIMIT) |
+| 99 | StopPx | C | Decimal > 0, multiple of the instrument's `tickSize` | **Required** for `OrdType=3` (STOP) and `OrdType=4` (STOP LIMIT) |
 | 59 | TimeInForce | N | `0`, `1`, `3`, `4` | Default: `0` (DAY); see [Time In Force](#17-time-in-force) |
-| 60 | TransactTime | N | UTC timestamp | Informational; not validated |
+| 60 | TransactTime | Y | UTC timestamp | Required by the FIX 4.2 dictionary; not otherwise used |
 
 ### Server → Client (response)
 
@@ -185,7 +186,7 @@ Response is one or more `ExecutionReport (8)` messages:
 | Scenario | ExecType (150) | OrdStatus (39) |
 |---|---|---|
 | Order accepted | `0` (NEW) | `0` (NEW) |
-| Fully filled | `F` (FILL) | `2` (FILLED) |
+| Fully filled | `2` (FILL) | `2` (FILLED) |
 | Partially filled | `1` (PARTIAL FILL) | `1` (PARTIALLY FILLED) |
 | IOC remainder cancelled | `4` (CANCELLED) | `4` (CANCELED) |
 | FOK cancelled (insufficient liquidity) | `4` (CANCELLED) | `4` (CANCELED) |
@@ -207,14 +208,14 @@ Cancel a live order.
 | 11 | ClOrdID | Y | New unique ID for this cancel request |
 | 41 | OrigClOrdID | Y | ClOrdID of the order to cancel |
 | 55 | Symbol | Y | Must match the original order's symbol |
-| 54 | Side | Y | Must match the original order's side |
-| 60 | TransactTime | N | Informational |
+| 54 | Side | Y | Required by the FIX 4.2 dictionary; not compared with the original order |
+| 60 | TransactTime | Y | Required by the FIX 4.2 dictionary; not otherwise used |
 
 ### Server → Client (response)
 
 | Scenario | Message |
 |---|---|
-| Cancel accepted | `ExecutionReport` with `ExecType=4` (CANCELLED) |
+| Cancel accepted | `ExecutionReport` with `ExecType=4` (CANCELED), `OrdStatus=4` |
 | Order not found | `OrderCancelReject (9)` |
 | Order already filled or cancelled | `OrderCancelReject (9)` |
 
@@ -222,34 +223,34 @@ Cancel a live order.
 
 ## 9. OrderCancelReplaceRequest (G) — 35=G
 
-Modify an existing live order. Only the fields listed below may be changed.  
-Symbol and side **cannot** be modified.
+Replace an existing live order. The original order is cancelled and the request is processed as a **new order** with its own quantity, prices and time in force. The new order starts with `CumQty=0`, and the simulator does not check the new quantity against the quantity already filled. The replacement is not validated for lot size, tick size or missing `Price` / `StopPx` (unlike `NewOrderSingle`).
+
+The original order is looked up by session, `OrigClOrdID` and `Symbol`. A different `Symbol` finds no order, so the request is rejected. `Side` is taken from the request and is not compared with the original.
 
 ### Client → Server
 
-| Tag | Field | Req | Modifiable | Notes |
-|---|---|---|---|---|
-| 35 | MsgType | Y | — | `G` |
-| 11 | ClOrdID | Y | — | New unique ID for the replace request |
-| 41 | OrigClOrdID | Y | — | ClOrdID of the order being replaced |
-| 55 | Symbol | Y | **No** | Must match original |
-| 54 | Side | Y | **No** | Must match original |
-| 40 | OrdType | Y | Yes | May change order type (see restrictions) |
-| 38 | OrderQty | Y | Yes | New total quantity; may not be less than already-filled quantity |
-| 44 | Price | C | Yes | Required if new OrdType is LIMIT or STOP LIMIT |
-| 99 | StopPx | C | Yes | Required if new OrdType is STOP or STOP LIMIT |
-| 59 | TimeInForce | N | Yes | New TIF, or retain original if omitted |
-| 60 | TransactTime | N | — | Informational |
+| Tag | Field | Req | Notes |
+|---|---|---|---|
+| 35 | MsgType | Y | `G` |
+| 11 | ClOrdID | Y | New unique ID for the replacement order |
+| 41 | OrigClOrdID | Y | ClOrdID of the order being replaced |
+| 21 | HandlInst | Y | Required by the FIX 4.2 dictionary; not used otherwise |
+| 55 | Symbol | Y | Must match the original order's symbol |
+| 54 | Side | Y | Side of the replacement order |
+| 40 | OrdType | Y | `1`, `2`, `3`, `4`. Any other value is treated as LIMIT |
+| 38 | OrderQty | Y | Total quantity of the replacement order. Optional in the FIX 4.2 dictionary, but without it the request gets no response |
+| 44 | Price | C | Used when the new OrdType is LIMIT or STOP LIMIT |
+| 99 | StopPx | C | Used when the new OrdType is STOP or STOP LIMIT |
+| 59 | TimeInForce | N | New TIF; `0` (DAY) if omitted |
+| 60 | TransactTime | Y | Required by the FIX 4.2 dictionary; not otherwise used |
 
 ### Server → Client (response)
 
-The original order is cancelled and a replacement order is created. Responses:
-
-1. `ExecutionReport` with `ExecType=5` (REPLACED) for the **cancelled** original order.
-2. `ExecutionReport` with `ExecType=0` (NEW) for the **replacement** order.
+1. `ExecutionReport` with `ExecType=5` (REPLACED) and `OrdStatus=4` for the **original** order (its own `ClOrdID`).
+2. `ExecutionReport` with `ExecType=0` (NEW) for the **replacement** order (`ClOrdID` = new ID, `OrigClOrdID` = old ID).
 3. Any fill reports from immediate matching of the replacement order.
 
-On failure: `OrderCancelReject (9)`.
+If the original order is not found or is already filled or cancelled: `OrderCancelReject (9)`.
 
 ---
 
@@ -264,20 +265,20 @@ Submit a single-symbol two-sided quote. The quote is inserted as resting limit o
 | 35 | MsgType | Y | `S` |
 | 117 | QuoteID | Y | Unique quote identifier |
 | 55 | Symbol | Y | Must be in `instruments.yml` |
-| 132 | BidPx | N | Bid price; required if `BidSize` is provided |
+| 132 | BidPx | N | Bid price. A side is placed only when both its price and a size above 0 are present |
 | 134 | BidSize | N | Bid quantity |
-| 133 | OfferPx | N | Ask (offer) price; required if `OfferSize` is provided |
+| 133 | OfferPx | N | Ask (offer) price |
 | 135 | OfferSize | N | Ask (offer) quantity |
 
-At least one side (Bid or Offer) must be present.
+A quote with neither side is accepted, and no order is placed. A new quote from the same session on the same symbol withdraws that session's previous resting quote.
 
 ### Server → Client (response)
 
 | Scenario | Message |
 |---|---|
-| Quote accepted | `QuoteAcknowledgement (b)` with `QuoteAckStatus=0` (ACCEPTED) |
-| Unknown symbol | `QuoteAcknowledgement (b)` with `QuoteAckStatus=5` (REJECTED) |
-| Any fill generated | One or more `ExecutionReport (8)` sent **before** the ack |
+| Quote accepted | `QuoteAcknowledgement (b)` with `QuoteAckStatus=0` (ACCEPTED), sent **first** |
+| Unknown symbol, or symbol in `HALT` state | `QuoteAcknowledgement (b)` with `QuoteAckStatus=5` (REJECTED); nothing is placed |
+| Any fill generated | One or more `ExecutionReport (8)` sent **after** the ack |
 
 ---
 
@@ -290,7 +291,7 @@ Submit quotes for multiple symbols in a single message.
 | Tag | Field | Req | Notes |
 |---|---|---|---|
 | 35 | MsgType | Y | `i` |
-| 1166 | MassQuoteID | Y | Unique ID for the mass quote message |
+| 117 | QuoteID | Y | Unique ID for the mass quote message (FIX 4.2 has no `MassQuoteID`) |
 | 296 | NoQuoteSets | Y | Number of quote set groups |
 
 **NoQuoteSets group (296):**
@@ -298,6 +299,8 @@ Submit quotes for multiple symbols in a single message.
 | Tag | Field | Req | Notes |
 |---|---|---|---|
 | 302 | QuoteSetID | Y | ID for this set |
+| 311 | UnderlyingSymbol | Y | Required by the FIX 4.2 dictionary; not used by the simulator |
+| 304 | TotQuoteEntries | Y | Required by the FIX 4.2 dictionary; not used by the simulator |
 | 295 | NoQuoteEntries | Y | Number of entries in this set |
 
 **NoQuoteEntries group (295):**
@@ -305,7 +308,7 @@ Submit quotes for multiple symbols in a single message.
 | Tag | Field | Req | Notes |
 |---|---|---|---|
 | 299 | QuoteEntryID | Y | Unique ID within the set |
-| 55 | Symbol | Y | Must be in `instruments.yml` |
+| 55 | Symbol | Y | Optional in the FIX 4.2 dictionary, but an entry without a known symbol is rejected. Must be in `instruments.yml` |
 | 132 | BidPx | N | Bid price |
 | 134 | BidSize | N | Bid quantity |
 | 133 | OfferPx | N | Ask price |
@@ -313,7 +316,7 @@ Submit quotes for multiple symbols in a single message.
 
 ### Server → Client (response)
 
-`MassQuoteAcknowledgement` is sent after processing all entries. Entries with unknown symbols are skipped (warning logged); remaining valid entries are processed. Any fills produced are sent as `ExecutionReport (8)` messages before the ack.
+Entries are processed in order. An entry with an unknown symbol, or a symbol in `HALT` state, is skipped (warning logged) and counted as rejected; the other entries are still processed. Fills produced by an entry are sent as `ExecutionReport (8)` messages immediately, so they arrive **before** the final `QuoteAcknowledgement`. After all entries, one `QuoteAcknowledgement` is sent (see [§15](#15-massquoteacknowledgement)).
 
 ---
 
@@ -328,10 +331,11 @@ Sent by the server in response to order operations and market activity.
 | 35 | MsgType | Y | `8` |
 | 37 | OrderID | Y | Server-assigned unique order identifier |
 | 17 | ExecID | Y | Unique execution identifier (`E<n>`) |
+| 20 | ExecTransType | Y | Always `0` (New) |
 | 150 | ExecType | Y | See table below |
 | 39 | OrdStatus | Y | Current status of the order; see table below |
 | 11 | ClOrdID | Y | Client order ID |
-| 41 | OrigClOrdID | N | Set on REPLACED or CANCELLED via replace |
+| 41 | OrigClOrdID | N | Set on the replacement order created by a CancelReplace |
 | 55 | Symbol | Y | Instrument symbol |
 | 54 | Side | Y | `1` (Buy) or `2` (Sell) |
 | 40 | OrdType | Y | Original order type |
@@ -339,14 +343,16 @@ Sent by the server in response to order operations and market activity.
 | 38 | OrderQty | Y | Total original quantity |
 | 14 | CumQty | Y | Total quantity filled so far |
 | 151 | LeavesQty | Y | Remaining open quantity |
-| 32 | LastQty | N | Quantity filled in this specific execution (fills only) |
+| 32 | LastShares | N | Quantity filled in this specific execution (fills only; FIX 4.2 name for tag 32) |
 | 31 | LastPx | N | Price of this specific fill (fills only) |
-| 6 | AvgPx | Y | Average fill price (`0.0` if no fills yet) |
+| 6 | AvgPx | Y | Price of the current fill; `0` on reports that are not fills (see [§23](#behavioural-notes)) |
 | 44 | Price | N | Limit price (if applicable) |
 | 99 | StopPx | N | Stop price (if applicable) |
-| 58 | Text | N | Rejection reason (on `ExecType=8`) |
-| 103 | OrdRejReason | N | Standard reject code (on `ExecType=8`) |
 | 60 | TransactTime | Y | UTC timestamp |
+
+`LastShares` and `LastPx` are required by the FIX 4.2 dictionary on every ExecutionReport, but the simulator sends them only on fills. Outbound messages are not validated against the dictionary.
+
+Reject reports (`ExecType=8`) are shorter. They carry `OrderID=NONE`, `ExecID=REJ-<n>`, `ExecType=8`, `OrdStatus=8`, `ClOrdID`, `Symbol=N/A`, `Side=7` (Undisclosed), `LeavesQty=0`, `CumQty=0`, `AvgPx=0`, `OrdRejReason` (103), `Text` (58) and `TransactTime`. They have no `ExecTransType`.
 
 ### ExecType (tag 150) Values
 
@@ -354,8 +360,8 @@ Sent by the server in response to order operations and market activity.
 |---|---|---|
 | `0` | NEW | Order accepted into book |
 | `1` | PARTIAL FILL | Partial fill execution |
-| `F` | FILL | Final fill – order fully filled |
-| `4` | CANCELLED | Order cancelled (explicit cancel, IOC remainder, or FOK insufficient liquidity) |
+| `2` | FILL | Final fill – order fully filled |
+| `4` | CANCELED | Order cancelled (explicit cancel, IOC remainder, or FOK insufficient liquidity) |
 | `5` | REPLACED | Original order cancelled by CancelReplace |
 | `8` | REJECTED | Order rejected at entry |
 | `6` | PENDING CANCEL | Internal state (not currently used) |
@@ -382,21 +388,22 @@ Sent when a cancel or cancel-replace request cannot be processed.
 | Tag | Field | Req | Notes |
 |---|---|---|---|
 | 35 | MsgType | Y | `9` |
-| 37 | OrderID | Y | `NONE` (order was not found) |
+| 37 | OrderID | Y | Always `NONE` |
 | 11 | ClOrdID | Y | ClOrdID from the rejected request |
-| 41 | OrigClOrdID | N | OrigClOrdID from the request |
+| 41 | OrigClOrdID | Y | OrigClOrdID from the request |
 | 39 | OrdStatus | Y | `8` (REJECTED) |
-| 434 | CxlRejResponseTo | Y | `1` (Cancel) or `2` (CancelReplace) |
-| 102 | CxlRejReason | Y | `0` =Too late to cancel, `1` = Unknown order |
-| 58 | Text | N | Human-readable explanation |
-| 60 | TransactTime | Y | UTC timestamp |
+| 434 | CxlRejResponseTo | Y | Always `1` (Order Cancel Request), also when the request was a CancelReplace |
+| 102 | CxlRejReason | N | Always `1` (Unknown order) |
+| 58 | Text | N | `Order not found or already completed` (cancel) or `Original order not found or already completed` (replace) |
+| 60 | TransactTime | N | UTC timestamp |
 
 ### CxlRejReason (tag 102) Values Used
 
 | Value | Meaning |
 |---|---|
-| `0` | Too late to cancel (order already filled or cancelled) |
-| `1` | Unknown order (OrigClOrdID not found in session's active orders) |
+| `1` | Unknown order. Sent for every rejected cancel or replace: `OrigClOrdID` not found in the session's orders, or the order is already filled or cancelled |
+
+`0` (Too late to cancel) is a valid FIX 4.2 value but the simulator does not send it.
 
 ---
 
@@ -409,9 +416,10 @@ Response to a `Quote (S)` message.
 | Tag | Field | Req | Notes |
 |---|---|---|---|
 | 35 | MsgType | Y | `b` |
-| 117 | QuoteID | Y | Echo of the `QuoteID` from the request |
+| 117 | QuoteID | N | Echo of the `QuoteID` from the request |
 | 297 | QuoteAckStatus | Y | `0` = Accepted, `5` = Rejected |
-| 58 | Text | N | Reason on rejection |
+
+No `Text` or `QuoteRejectReason` is sent.
 
 ---
 
@@ -424,16 +432,16 @@ Response to a `MassQuote (i)` message. Uses the same `MsgType=b` as QuoteAcknowl
 | Tag | Field | Req | Notes |
 |---|---|---|---|
 | 35 | MsgType | Y | `b` |
-| 1166 | MassQuoteID | Y | Echo of the `MassQuoteID` from the request |
+| 117 | QuoteID | N | Echo of the `QuoteID` from the `MassQuote` request (empty if it was missing) |
 | 297 | QuoteAckStatus | Y | `0` = All entries accepted, `5` = One or more entries rejected |
 
-Individual entry-level rejections (e.g., unknown symbol) are logged server-side but do not produce per-entry rejection messages.
+Individual entry-level rejections (e.g., unknown symbol, `HALT`) are logged server-side but do not produce per-entry rejection messages. The ack has no quote set or entry groups.
 
 ---
 
 ## 16. Order Types
 
-Controlled by tag **OrdType (40)**.
+Controlled by tag **OrdType (40)**. Other FIX 4.2 values (`5` and up) are not supported: `NewOrderSingle` with such a value gets no response (the error is logged server-side).
 
 | FIX Value | Name | Behaviour |
 |---|---|---|
@@ -446,7 +454,7 @@ Controlled by tag **OrdType (40)**.
 
 ## 17. Time In Force
 
-Controlled by tag **TimeInForce (59)**. Default is `DAY (0)` if the field is absent.
+Controlled by tag **TimeInForce (59)**. Default is `DAY (0)` if the field is absent. The other FIX 4.2 values (`2` At the Opening, `5` Good Till Crossing, `6` Good Till Date) are accepted but treated as `DAY`.
 
 | FIX Value | Name | Behaviour |
 |---|---|---|
@@ -487,7 +495,7 @@ When an incoming (aggressor) order is processed:
 3. At each price level, match against resting orders FIFO.
 4. A **LIMIT aggressor** stops when no resting price satisfies the limit: `ask <= bid_limit` for buys; `bid >= ask_limit` for sells.
 5. A **MARKET aggressor** matches all available liquidity regardless of price.
-6. Each match produces an `ExecutionReport (8)` for **both** the aggressor and the passive resting order.
+6. Each match produces an execution for **both** the aggressor and the passive resting order. Both `ExecutionReport (8)` messages are sent to the **aggressor's** session; the passive order's owner does not receive a FIX report for the fill (known limitation).
 
 ### 18.3 Fill Price
 
@@ -575,11 +583,30 @@ When the server receives a Quote or MassQuote:
 - These orders participate in matching immediately upon insertion.
 - Any unfilled remainder rests in the book.
 
-### 20.3 Market Data Output
+### 20.3 Market Data (top of book)
 
-The simulator does **not** publish market data (no `MarketDataSnapshotFullRefresh` / `MarketDataIncrementalRefresh`).  
-Clients receive fills via `ExecutionReport (8)` messages only.  
-Market data publishing may be added in a future version.
+The simulator publishes best bid and best offer (with total quantity at that price) per symbol, using FIX 4.2 market data messages.
+
+**`MarketDataRequest (V)`**
+
+| Tag | Field | Req | Supported values |
+|---|---|---|---|
+| 262 | MDReqID | Y | Any string. A request without it is ignored |
+| 263 | SubscriptionRequestType | Y | `0` snapshot, `1` snapshot + updates, `2` unsubscribe |
+| 264 | MarketDepth | Y | `1` only (top of book) |
+| 265 | MDUpdateType | N | `1` (incremental) only, if present |
+| 267 | NoMDEntryTypes | Y | Group of `269` MDEntryType: `0` (Bid), `1` (Offer). Any other value is rejected. If the group is empty, both sides are sent |
+| 146 | NoRelatedSym | Y | Group of `55` Symbol. Every symbol must be in `instruments.yml` |
+
+**Responses**
+
+| Message | When |
+|---|---|
+| `MarketDataSnapshotFullRefresh (W)` | One per symbol, for request type `0` and `1`. Contains `MDReqID`, `Symbol`, `NoMDEntries` (268) and one entry (`269`, `270` MDEntryPx, `271` MDEntrySize) per non-empty side |
+| `MarketDataIncrementalRefresh (X)` | Request type `1`: sent when the best bid or offer (price or quantity) changes. The simulator checks about every 100 ms. Entry has `279` MDUpdateAction `0` (New), or `2` (Delete, no price) when the side becomes empty, plus `269`, `55`, and `270` / `271` |
+| `MarketDataRequestReject (Y)` | `MDReqID`, `281` MDReqRejReason and `58` Text. Reasons: `0` unknown or missing symbol, `4` unsupported SubscriptionRequestType, `5` unsupported MarketDepth, `6` unsupported MDUpdateType, `8` unsupported MDEntryType |
+
+Subscriptions end on request type `2` or when the session logs out. Trades, last price and depth beyond the top of book are not published.
 
 ---
 
@@ -589,27 +616,33 @@ Market data publishing may be added in a future version.
 
 | Condition | OrdRejReason (103) | Tag |
 |---|---|---|
-| Unknown symbol | `0` (BROKER_EXCHANGE_OPTION) | 55 |
-| LIMIT order missing `Price` | `0` | 44 |
-| STOP LIMIT order missing `Price` | `0` | 44 |
-| STOP order missing `StopPx` | `0` | 99 |
-| Unsupported `Side` value | `0` | 54 |
-| Unsupported `OrdType` value | `0` | 40 |
+| Unknown symbol | `1` (Unknown symbol) | 55 |
+| Symbol in `HALT` state | `2` (Exchange closed) | 55 |
+| Symbol in `QUOTES_ONLY` state | `2` (Exchange closed) | 55 |
+| `OrderQty` zero, negative or fractional | `0` (Broker / exchange option) | 38 |
+| `OrderQty` not a multiple of the instrument's `lotSize` | `0` | 38 |
+| LIMIT or STOP LIMIT order missing `Price` | `0` | 44 |
+| STOP or STOP LIMIT order missing `StopPx` | `0` | 99 |
+| `Price` or `StopPx` not a multiple of the instrument's `tickSize` | `18` (Invalid price increment) | 44 / 99 |
+
+`18` is not in the FIX 4.2 `OrdRejReason` enumeration (`0`–`8`). The simulator sends it anyway, so a strict FIX 4.2 client may need to tolerate it.
+
+`NewOrderSingle` with a `Side` other than `1` / `2`, or an `OrdType` other than `1`–`4`, gets **no response**; the error is logged server-side. Values outside the FIX 4.2 enumeration are refused earlier with a session-level Reject (`35=3`).
 
 ### 21.2 Cancel / Replace Rejected (OrderCancelReject)
 
 | Condition | CxlRejReason (102) |
 |---|---|
 | `OrigClOrdID` not found for this session | `1` (Unknown Order) |
-| Order already filled | `0` (Too Late to Cancel) |
-| Order already cancelled | `0` (Too Late to Cancel) |
-| Unknown symbol on replace | `1` (Unknown Order) |
+| Order already filled | `1` (Unknown Order) |
+| Order already cancelled | `1` (Unknown Order) |
+| Unknown symbol on cancel or replace | `1` (Unknown Order) |
 
 ### 21.3 Session-Level Rejects
 
 | Condition | Response |
 |---|---|
-| `BeginString` ≠ `FIX.4.4` | Reject / Logout |
+| `BeginString` ≠ `FIX.4.2` | Reject / Logout |
 | `EncryptMethod` ≠ `0` | Reject / Logout |
 | Invalid checksum | Session Reject (35=3) |
 | Duplicate sequence number | Session Reject with `SessionRejectReason=47` |
@@ -630,7 +663,7 @@ Market data publishing may be added in a future version.
 
 | Value | Name |
 |---|---|
-| `1` | Market *(internal only)* |
+| `1` | Market |
 | `2` | Limit |
 | `3` | Stop |
 | `4` | Stop Limit |
@@ -650,8 +683,8 @@ Market data publishing may be added in a future version.
 |---|---|
 | `0` | New |
 | `1` | Partial Fill |
-| `F` | Fill |
-| `4` | Cancelled |
+| `2` | Fill |
+| `4` | Canceled |
 | `5` | Replaced |
 | `8` | Rejected |
 
@@ -669,15 +702,22 @@ Market data publishing may be added in a future version.
 
 | Value | Name |
 |---|---|
-| `1` | Order Cancel Request |
-| `2` | Order Cancel Replace Request |
+| `1` | Order Cancel Request *(the only value sent)* |
 
 ### CxlRejReason (tag 102)
 
 | Value | Name |
 |---|---|
-| `0` | Too Late to Cancel |
-| `1` | Unknown Order |
+| `1` | Unknown Order *(the only value sent)* |
+
+### OrdRejReason (tag 103)
+
+| Value | Name |
+|---|---|
+| `0` | Broker / exchange option |
+| `1` | Unknown symbol |
+| `2` | Exchange closed |
+| `18` | Invalid price increment *(outside the FIX 4.2 enumeration)* |
 
 ### QuoteAckStatus (tag 297)
 
@@ -695,22 +735,20 @@ Market data publishing may be added in a future version.
 | Feature | Notes |
 |---|---|
 | SSL / TLS | Plain TCP only |
-| FIX versions other than 4.4 | Hard-coded |
+| FIX versions other than 4.2 | `BeginString=FIX.4.2` and the `FIX42.xml` dictionary are configured; a FIX 4.4 client is refused |
 | ~~Market orders from client~~ | Supported: `OrdType=1` (MARKET) is accepted, including with `TimeInForce=4` (FOK) for all-or-nothing market orders |
 | Short selling controls | No net-position tracking |
 | Position limits | No quantity, notional, or position limit checks |
-| Price limits (circuit breakers) | No tick-size validation or price banding |
-| Order expiry (GTD, GTX) | `TimeInForce=6` (Good Till Date) not supported |
-| Market-at-open / market-on-close | `TimeInForce=2` (OPG) and `OrdType=5` not supported |
+| Price limits (circuit breakers) | No price banding. New orders are checked against tick size and lot size only |
+| Order expiry (GTD, GTX) | `TimeInForce=5` (Good Till Crossing) and `6` (Good Till Date) are treated as DAY |
+| Market-at-open / market-on-close | `TimeInForce=2` (At the Opening) is treated as DAY; `OrdType=5` is not supported |
 | Commission and fees | Not calculated |
 | Multiple exchanges / routing | Single virtual exchange only |
-| Market data subscriptions | No `MarketDataRequest (V)` support |
-| Trade Capture Reports | No `TradeCaptureReport (AE)` |
+| Market depth | Market data is top of book only (`MarketDepth=1`), see [§20.3](#203-market-data-top-of-book) |
 | Drop Copy | Not supported |
 | Order status request | No `OrderStatusRequest (H)` support |
-| Mass order cancel | No `OrderMassCancelRequest (q)` |
 | Persistence of order state | Orders exist **only in memory**; restarting the server clears all orders; only FIX message sequence numbers are persisted |
-| Fractional quantities | `OrderQty` is truncated to integer |
+| Fractional quantities | Rejected on `NewOrderSingle`; see [§21.1](#211-order-rejected-executionreport-exectype8) |
 | Pegged orders | Not supported |
 | Iceberg / reserve orders | Not supported |
 | Cross orders | Not supported |
@@ -719,7 +757,7 @@ Market data publishing may be added in a future version.
 ### Behavioural Notes
 
 - Order books are **global** — all sessions see the same liquidity. A GTC order from session A will match against an order from session B.
-- Quote legs are treated as anonymous resting limit orders (no special quote cancel message is required; use `OrderCancelRequest` with the internal `ClOrdID` that the server would have assigned).
+- Quote legs rest as GTC limit orders with `ClOrdID` `q-bid-<QuoteID>` and `q-ask-<QuoteID>` (for a MassQuote entry, `<QuoteID>` is the `QuoteEntryID`). A session's next quote on the same symbol withdraws them. There is no quote cancel message.
 - There is no concept of pre-market or after-hours. The server accepts orders at any time.
 - The `AvgPx (6)` field in `ExecutionReport` reflects the price of the **current fill only**, not a cumulative weighted average. A true VWAP calculation across multiple partial fills is not implemented.
 - Stop triggers are evaluated **synchronously** within the processing of each fill. Under very high throughput this means a cascade of triggered stops from a single fill is processed entirely before the next incoming message.
@@ -730,14 +768,40 @@ Market data publishing may be added in a future version.
 
 ## 24. Admin HTTP API
 
-The simulator embeds an HTTP server on port **8080** (configurable via JVM system property `admin.port`).
+The simulator embeds an HTTP server (Javalin) for the admin UI and for scripting.
+
+| Setting | Default | How to change |
+|---|---|---|
+| Port | `8080` | JVM property `-Dadmin.port` |
+| Bind address | `127.0.0.1` (loopback) | `-Dadmin.bind` or env `ADMIN_BIND`. The Docker image sets `0.0.0.0` |
+| Admin token | Generated at startup and written to the log | `-Dadmin.token` or env `ADMIN_TOKEN` |
 
 All endpoints:
-- Respond with **JSON** (`Content-Type: application/json`).
-- Require **no authentication** — intended for internal / local use only.
-- Allow **any origin** (`Access-Control-Allow-Origin: *`).
+- Respond with **JSON** (`Content-Type: application/json`). Errors are `{"error": "<message>"}` with status `400`, `404` or `500`.
+- Need **no authentication for reads** (`GET`).
+- Need **`Authorization: Bearer <token>`** for every `POST`, `PUT`, `PATCH` and `DELETE`. A missing or wrong token gets `401`.
+- Are **same-origin only**: there is no CORS support, so a browser page from another origin cannot call the API.
 
-A React-based admin UI is served from `/` when the build artefact is present in `admin-ui/dist/`.
+The WebSocket feed (§24.9) is **not** authenticated.
+
+A React-based admin UI is served from `/` when the build artefact is present in `admin-ui/dist/` (path configurable with `-Dadmin.ui`). It asks for the token once per browser session.
+
+### Paging
+
+`GET /api/orders`, `/api/orders/history`, `/api/trades` and `/api/executions` return a page, newest first:
+
+```json
+{"total": 120, "offset": 0, "limit": 25, "rows": [ ... ]}
+```
+
+| Query Parameter | Default | Range | Description |
+|---|---|---|---|
+| `offset` | `0` | `0` or more | Rows to skip, counted from the newest |
+| `limit` | `25` | `1`–`500` | Rows to return |
+
+A value that is not a whole number, or is out of range, gets `400`. `total` counts all rows that match the filters, not just the page.
+
+Retained history is capped: 10 000 trades, 100 000 executions and 10 000 orders (oldest completed entries are dropped first; open orders are never dropped).
 
 ---
 
@@ -745,19 +809,20 @@ A React-based admin UI is served from `/` when the build artefact is present in 
 
 #### `GET /api/orders`
 
-Returns all **currently active** (open) orders.
+Returns the **currently active** (open) orders, newest first, as a page.
 
 | Query Parameter | Type | Description |
 |---|---|---|
 | `symbol` | string | Filter by symbol (exact match); omit for all symbols |
+| `offset`, `limit` | integer | See [Paging](#paging) |
 
-**Response** — array of order objects:
+**Response:** page envelope whose `rows` are order objects:
 
 | Field | Type | Description |
 |---|---|---|
 | `orderId` | integer | Internal sequential order ID |
 | `clOrdId` | string | Client's `ClOrdID` (tag 11) |
-| `sessionId` | string | FIX SessionID string |
+| `sessionId` | string | FIX SessionID string, for example `FIX.4.2:EXCHANGE->CLIENT` |
 | `symbol` | string | Instrument symbol (tag 55) |
 | `side` | string | `BUY` or `SELL` |
 | `type` | string | `LIMIT`, `MARKET`, `STOP`, `STOP_LIMIT` |
@@ -774,28 +839,30 @@ Returns all **currently active** (open) orders.
 
 #### `GET /api/orders/history`
 
-Returns **completed** orders (filled, cancelled, rejected). Accepts the same `?symbol=` filter. Response schema identical to `GET /api/orders`.
+Returns the retained **completed** orders (filled, cancelled, rejected), newest first, as a page. Same `symbol`, `offset` and `limit` parameters. Rows have the same schema as `GET /api/orders`.
 
 ---
 
 #### `DELETE /api/orders/{orderId}`
 
-Administratively cancels a single order by its internal `orderId`. The server sends an `ExecutionReport (ExecType=4)` to the order owner's FIX session.
+*Needs the admin token.* Administratively cancels a single order by its internal `orderId`. The server sends an `ExecutionReport (ExecType=4)` to the order owner's FIX session, if it is connected.
 
 **Response:**
 ```json
 {"status": "ok", "orderId": 42}
 ```
 
+`400` if `orderId` is not a number, `404` if the order does not exist.
+
 ---
 
 #### `DELETE /api/orders?symbol=AAPL`
 
-Administratively cancels **all active orders** on the given symbol. Each order owner receives an `ExecutionReport (ExecType=4)`.
+*Needs the admin token.* Administratively cancels **all active orders** on the given symbol. Each order owner receives an `ExecutionReport (ExecType=4)`.
 
 | Query Parameter | Required | Description |
 |---|---|---|
-| `symbol` | Yes | Instrument symbol |
+| `symbol` | Yes | Instrument symbol (`400` if missing) |
 
 **Response:**
 ```json
@@ -808,13 +875,14 @@ Administratively cancels **all active orders** on the given symbol. Each order o
 
 #### `GET /api/trades`
 
-Returns the trade log (all fills that produced a matched trade).
+Returns the trade log (one record per aggressor fill), newest first, as a page.
 
 | Query Parameter | Type | Description |
 |---|---|---|
 | `symbol` | string | Filter by symbol; omit for all |
+| `offset`, `limit` | integer | See [Paging](#paging) |
 
-**Response** — array of trade objects:
+**Response:** page envelope whose `rows` are trade objects:
 
 | Field | Type | Description |
 |---|---|---|
@@ -830,22 +898,23 @@ Returns the trade log (all fills that produced a matched trade).
 
 #### `GET /api/executions`
 
-Returns the execution log: all `ExecutionReport` entries generated by the engine, including fills, cancels, and replaces.
+Returns the execution log: every execution the engine generated, including NEW acknowledgements, fills, cancels, replaces and rejects. Newest first, as a page.
 
 | Query Parameter | Type | Description |
 |---|---|---|
 | `symbol` | string | Filter by symbol; omit for all |
-| `clientId` | string | Filter by CompID; omit for all |
+| `clientId` | string | Keeps executions whose session ID **contains** this text (for example a CompID); omit for all |
+| `offset`, `limit` | integer | See [Paging](#paging) |
 
-**Response** — array of execution objects:
+**Response:** page envelope whose `rows` are execution objects:
 
 | Field | Type | Description |
 |---|---|---|
-| `execId` | string | Internal execution ID |
+| `execId` | string | Internal execution ID (`E<n>`) |
 | `time` | string | ISO-8601 UTC timestamp |
 | `symbol` | string | Instrument symbol |
-| `execType` | string | `FILL`, `PARTIAL_FILL`, `CANCELLED`, `REPLACED`, `REJECTED` |
-| `side` | string\|null | `BUY` or `SELL`; null for admin-generated events |
+| `execType` | string | `NEW`, `PARTIAL_FILL`, `FILL`, `CANCELLED`, `REPLACED`, `REJECTED` |
+| `side` | string\|null | `BUY` or `SELL` |
 | `price` | string\|null | Decimal fill price; null for non-fill events |
 | `qty` | integer | Fill quantity (0 for non-fill events) |
 | `clOrdId` | string | Client's `ClOrdID` |
@@ -868,24 +937,50 @@ Returns the trading state of every configured instrument.
 | State | Meaning |
 |---|---|
 | `OPEN` | Full order matching active |
-| `HALT` | All order submission rejected; existing book retained |
-| `QUOTES_ONLY` | Only Quote / MassQuote messages accepted |
+| `HALT` | New orders and quotes are rejected; the existing book is kept |
+| `QUOTES_ONLY` | New orders are rejected; Quote / MassQuote messages are accepted |
 
 ---
 
 #### `POST /api/instruments/{symbol}/state`
 
-Changes the trading state for a symbol. Also triggers an `instrument_state` WebSocket event.
+*Needs the admin token.* Changes the trading state for a symbol. Also triggers an `instrument_state` WebSocket event.
 
 **Request body:**
 ```json
 {"state": "HALT"}
 ```
 
+`state` is case-insensitive. `400` if `state` is missing or not one of `OPEN`, `HALT`, `QUOTES_ONLY`.
+
 **Response:**
 ```json
 {"symbol": "MSFT", "state": "HALT"}
 ```
+
+---
+
+#### `POST /api/instruments/{symbol}/book`
+
+*Needs the admin token.* Sets a synthetic price level on the order book. **Every order already resting at `price` on `side` is cancelled, including clients' orders, and no FIX report is sent for them.** If `qty` is above 0, one admin GTC limit order for `qty` is placed at that price; `qty=0` just clears the level. The new order is added directly to the book without matching against the opposite side. Publishes a book update to the WebSocket feed.
+
+**Request body:**
+```json
+{"side": "BUY", "price": "150.00", "qty": 500}
+```
+
+| Field | Required | Description |
+|---|---|---|
+| `side` | Yes | `BUY` or `SELL` (case-insensitive) |
+| `price` | Yes | Decimal price |
+| `qty` | Yes | Whole number, 0 or more |
+
+**Response:**
+```json
+{"status": "ok", "symbol": "AAPL", "side": "BUY", "price": "150.00", "qty": 500}
+```
+
+`404` for an unknown symbol, `400` for a missing or invalid field.
 
 ---
 
@@ -900,14 +995,14 @@ Returns **currently connected** FIX clients (active sessions only).
 | Field | Type | Description |
 |---|---|---|
 | `sessionId` | string | FIX SessionID string |
-| `compId` | string | Target CompID (the exchange side) |
-| `senderCompId` | string | Sender CompID (the client's CompID) |
+| `compId` | string | The client's CompID (target CompID of the exchange session) |
+| `senderCompId` | string | The exchange's CompID (`EXCHANGE`) |
 
 ---
 
 #### `DELETE /api/clients/{compId}`
 
-Administratively disconnects all active FIX sessions matching the given `compId`. The server sends a `Logout (5)` before closing the TCP connection.
+*Needs the admin token.* Administratively disconnects all active FIX sessions matching the given `compId`. The server sends a `Logout (5)` before closing the TCP connection.
 
 **Response:**
 ```json
@@ -929,16 +1024,16 @@ Returns the blocked-client list. Clients on this list are rejected at `Logon`.
 
 #### `POST /api/clients/blocked`
 
-Adds a CompID to the blocked list.
+*Needs the admin token.* Adds a CompID to the blocked list.
 
 **Request body:** `{"compId": "BAD_FIRM"}`  
-**Response:** `{"status": "ok", "compId": "BAD_FIRM"}`
+**Response:** `{"status": "ok", "compId": "BAD_FIRM"}` (`400` if `compId` is missing)
 
 ---
 
 #### `DELETE /api/clients/blocked/{compId}`
 
-Removes a CompID from the blocked list.
+*Needs the admin token.* Removes a CompID from the blocked list.
 
 **Response:** `{"status": "ok"}`
 
@@ -957,16 +1052,16 @@ Returns the allow list. When the allow list is **non-empty**, only listed CompID
 
 #### `POST /api/clients/allowed`
 
-Adds a CompID to the allow list.
+*Needs the admin token.* Adds a CompID to the allow list.
 
 **Request body:** `{"compId": "FIRM_A"}`  
-**Response:** `{"status": "ok", "compId": "FIRM_A"}`
+**Response:** `{"status": "ok", "compId": "FIRM_A"}` (`400` if `compId` is missing)
 
 ---
 
 #### `DELETE /api/clients/allowed/{compId}`
 
-Removes a CompID from the allow list.
+*Needs the admin token.* Removes a CompID from the allow list.
 
 **Response:** `{"status": "ok"}`
 
@@ -976,7 +1071,7 @@ Removes a CompID from the allow list.
 
 #### `GET /api/sessions`
 
-Returns the full session history — all CompIDs that have ever connected, whether currently active or not. Results are sorted newest-first by `loginTime`.
+Returns the full session history — all CompIDs that have ever connected since the simulator started, whether currently active or not. Results are sorted newest-first by `loginTime`. This endpoint is not paged.
 
 **Response** — array of:
 
@@ -991,6 +1086,26 @@ Returns the full session history — all CompIDs that have ever connected, wheth
 | `open` | integer | Currently open (unfilled) orders |
 | `cancelled` | integer | Cancelled orders |
 | `filled` | integer | Fully-filled orders |
+| `seqIn` | integer\|null | Next incoming sequence number the simulator expects; `null` if the QuickFIX/J session is not available |
+| `seqOut` | integer\|null | Next outgoing sequence number the simulator will send; `null` if the QuickFIX/J session is not available |
+
+---
+
+#### `POST /api/sessions/{compId}/reset-seq`
+
+*Needs the admin token.* Sets the next expected incoming and next outgoing FIX sequence numbers for the sessions of `compId`.
+
+**Request body:**
+```json
+{"seqIn": 1, "seqOut": 1}
+```
+
+Both values are required and must be 1 or more (`400` otherwise). `404` if no session for `compId` can be found, `500` if QuickFIX/J refuses the change.
+
+**Response:**
+```json
+{"status": "ok", "compId": "CLIENT", "seqIn": 1, "seqOut": 1}
+```
 
 ---
 
@@ -998,39 +1113,41 @@ Returns the full session history — all CompIDs that have ever connected, wheth
 
 #### `GET /api/messages`
 
-Returns a paginated log of raw FIX messages exchanged with clients. The log is held in memory (capacity 20 000 entries); oldest entries are evicted when full. Results are returned newest-first.
+Returns the raw FIX messages exchanged with clients, newest first. When session log files exist in `logs/`, the full history is read from them. Otherwise the log is the in-memory window of the most recent 20 000 messages, and older ones are evicted.
 
 | Query Parameter | Type | Default | Description |
 |---|---|---|---|
 | `clientId` | string | — | Filter by CompID; omit for all |
 | `symbol` | string | — | Filter by Symbol (tag 55); omit for all |
-| `page` | integer | `1` | 1-based page number |
-| `pageSize` | integer | `100` | Records per page; capped at 500 |
+| `text` | string | — | Keep messages whose field values contain this text (case-insensitive) |
+| `offset` | integer | `0` | Messages to skip, counted from the newest. Values below 0 are treated as 0 |
+| `limit` | integer | `100` | Messages to return; clamped to `1`–`500` |
+
+Unlike the other list endpoints, an invalid `offset` or `limit` here does not give `400`; it falls back to the default.
 
 **Response:**
 ```json
 {
   "total": 24,
-  "page": 1,
-  "pageSize": 5,
-  "pageCount": 5,
+  "offset": 0,
+  "limit": 5,
   "messages": [
     {
       "id": 24,
-      "sessionId": "FIX.4.4:EXCHANGE->CLIENT:0:0:0",
+      "sessionId": "FIX.4.2:EXCHANGE->CLIENT",
       "compId": "CLIENT",
       "direction": "IN",
       "msgType": "D",
       "symbol": "AAPL",
       "time": "2026-02-15T12:34:56.123Z",
       "tags": [
-        {"tag": 8,  "val": "FIX.4.4"},
-        {"tag": 35, "val": "D"},
-        {"tag": 49, "val": "CLIENT"},
-        {"tag": 55, "val": "AAPL"},
-        {"tag": 54, "val": "1"},
-        {"tag": 44, "val": "150.00"},
-        {"tag": 38, "val": "100"}
+        {"tag": "8",  "val": "FIX.4.2"},
+        {"tag": "35", "val": "D"},
+        {"tag": "49", "val": "CLIENT"},
+        {"tag": "55", "val": "AAPL"},
+        {"tag": "54", "val": "1"},
+        {"tag": "44", "val": "150.00"},
+        {"tag": "38", "val": "100"}
       ]
     }
   ]
@@ -1039,31 +1156,65 @@ Returns a paginated log of raw FIX messages exchanged with clients. The log is h
 
 | Field | Type | Description |
 |---|---|---|
-| `id` | integer | Monotonically increasing log entry ID |
+| `total` | integer | Number of messages matching the filters |
+| `id` | integer | Log entry ID |
 | `sessionId` | string | FIX SessionID string |
 | `compId` | string | Client's CompID |
 | `direction` | string | `IN` (client→server) or `OUT` (server→client) |
 | `msgType` | string | Value of tag 35 (`D`, `8`, `F`, `A`, etc.) |
 | `symbol` | string\|null | Value of tag 55 if present in the message |
 | `time` | string | ISO-8601 UTC timestamp |
-| `tags` | array | Full list of `{tag: N, val: "..."}` objects covering every FIX field in the message |
+| `tags` | array | Every FIX field in the message as `{"tag": "<number as text>", "val": "<value>"}` |
 
 ---
 
-### 24.8 WebSocket Feed
+### 24.8 Dashboard
+
+#### `GET /api/dashboard`
+
+Returns summary figures for the UI home page. Counters are lifetime totals since the simulator started and are not affected by the history caps.
+
+| Field | Type | Description |
+|---|---|---|
+| `totalOrders` | integer | Orders received |
+| `openOrders` | integer | Orders currently open |
+| `tradeCount` | integer | Trades |
+| `execCount` | integer | Executions |
+| `ordersByStatus` | object | Order count per status, for example `{"FILLED": 10, "NEW": 3}` |
+| `activeSessions` | integer | Connected sessions |
+| `totalSessions` | integer | Sessions seen since start |
+| `volumeBySymbol` | object | `{"AAPL": {"trades": 5, "volume": 500}}` for every symbol |
+| `instrumentStates` | object | Same as `GET /api/instruments` |
+| `recentTrades` | array | The last 50 trades (same fields as `GET /api/trades` rows), **oldest first** |
+| `messagesLogged` | integer | FIX messages recorded since start (inbound and outbound) |
+
+---
+
+### 24.9 WebSocket Feed
 
 #### `WS /api/ws/events`
 
-A WebSocket endpoint for real-time admin UI updates. Multiple concurrent connections are supported.
+A WebSocket endpoint for real-time admin UI updates. Multiple concurrent connections are supported. It needs no token.
 
-**On connect**, the server immediately sends a state snapshot:
+**On connect**, the server sends:
+
+1. A state snapshot of the instruments:
+   ```json
+   {"type": "snapshot", "AAPL": "OPEN", "MSFT": "HALT"}
+   ```
+2. One `book_update` message per symbol (see below), so the UI shows the current book at once.
+
+**After that**, events are **batched**. Every 200 ms the server sends one text message holding a JSON **array** of the events that happened since the last tick, for example:
+
 ```json
-{"type": "snapshot", "AAPL": "OPEN", "MSFT": "HALT"}
+[{"type": "trade", "...": "..."}, {"type": "book_update", "...": "..."}]
 ```
+
+A `book_update` is sent once per tick for each symbol whose book changed, not once per change. If nothing happens for 10 seconds, the server sends `[{"type":"heartbeat"}]` to keep the connection open. Events are produced only while at least one client is connected.
 
 #### `book_update`
 
-Emitted whenever the order book for a symbol changes: after any fill, after an order rests in the book, after a cancel, and after a replace.
+The aggregated book of one symbol.
 
 ```json
 {
@@ -1092,7 +1243,7 @@ Up to 100 levels per side are included. `bids` are sorted best (**highest**) fir
 
 #### `trade`
 
-Emitted once per aggressor fill (not once per passive counterparty).
+Emitted once per aggressor fill (not once per passive counterparty). Same fields as a `GET /api/trades` row, plus `type`.
 
 ```json
 {
@@ -1107,14 +1258,14 @@ Emitted once per aggressor fill (not once per passive counterparty).
 
 #### `order_event`
 
-Emitted when an order is accepted into the book or cancelled by the engine.
+Emitted when an order is accepted (status `NEW`) or cancelled through the engine.
 
 ```json
 {
   "type": "order_event",
   "orderId": 42,
   "clOrdId": "ORD-001",
-  "sessionId": "FIX.4.4:EXCHANGE->CLIENT:0:0:0",
+  "sessionId": "FIX.4.2:EXCHANGE->CLIENT",
   "symbol": "AAPL",
   "side": "BUY",
   "status": "NEW",
@@ -1128,7 +1279,7 @@ Emitted when an order is accepted into the book or cancelled by the engine.
 Emitted when a FIX client completes Logon.
 
 ```json
-{"type": "session_connect", "compId": "CLIENT", "sessionId": "FIX.4.4:EXCHANGE->CLIENT:0:0:0"}
+{"type": "session_connect", "compId": "CLIENT", "sessionId": "FIX.4.2:EXCHANGE->CLIENT"}
 ```
 
 #### `session_disconnect`
@@ -1136,7 +1287,7 @@ Emitted when a FIX client completes Logon.
 Emitted when a FIX client disconnects or logs out.
 
 ```json
-{"type": "session_disconnect", "compId": "CLIENT", "sessionId": "FIX.4.4:EXCHANGE->CLIENT:0:0:0"}
+{"type": "session_disconnect", "compId": "CLIENT", "sessionId": "FIX.4.2:EXCHANGE->CLIENT"}
 ```
 
 #### `instrument_state`
@@ -1147,9 +1298,17 @@ Emitted when a state change is applied via `POST /api/instruments/{symbol}/state
 {"type": "instrument_state", "symbol": "MSFT", "state": "HALT"}
 ```
 
+#### `heartbeat`
+
+```json
+{"type": "heartbeat"}
+```
+
 ---
 
-*Document version: 1.2 — February 2026*  
+*Document version: 1.4 — November 2026*  
 *Corresponds to `fix-simulator` version `1.0.0-SNAPSHOT`*  
 *Changes in 1.1: FOK implemented as true all-or-nothing pre-check (§17, §18.5); MARKET orders accepted from clients (§16, §23).*  
-*Changes in 1.2: Added section 24 — Admin HTTP API (REST endpoints + WebSocket feed); documents `/api/sessions`, `/api/messages`, `aggressorSide` in trade events, and all WebSocket event types.*
+*Changes in 1.2: Added section 24 — Admin HTTP API (REST endpoints + WebSocket feed); documents `/api/sessions`, `/api/messages`, `aggressorSide` in trade events, and all WebSocket event types.*  
+*Changes in 1.3: Protocol sections (§1–§23) rewritten to match the FIX 4.2 implementation: `BeginString=FIX.4.2`, `ExecType=2` for fills, `LastShares`, `ExecTransType`, `QuoteID` on MassQuote and acks, required 4.2 fields, actual reject codes, top-of-book market data (§20.3).*  
+*Changes in 1.4: Section 24 rewritten to match the code: bearer-token auth for writes, loopback bind, no CORS, paged list endpoints, new endpoints (`/api/dashboard`, `/api/sessions/{compId}/reset-seq`, `/api/instruments/{symbol}/book`), `seqIn`/`seqOut` on sessions, `/api/messages` offset/limit/text, batched WebSocket events and `heartbeat`.*

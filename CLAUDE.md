@@ -33,7 +33,7 @@ There is no lint configuration in the repo (no ESLint, Checkstyle or similar), a
 
 ## Architecture
 
-**Protocol is FIX 4.2 in practice.** `config/server.cfg` sets `BeginString=FIX.4.2`, the handlers import `quickfix.fix42.*`, and the store/log files are named `FIX.4.4-…`. The README and `FIX_SPEC.md` say FIX 4.4. Trust the code and config.
+**Protocol is FIX 4.2 in practice.** `config/server.cfg` sets `BeginString=FIX.4.2`, the handlers import `quickfix.fix42.*`, and the store/log files are named `FIX.4.2-…`. The README and `FIX_SPEC.md` also say FIX 4.2. If a document says 4.4, it is stale: trust the code and config.
 
 **Startup wiring (`Main.main`).** Read this first, since everything is constructed by hand here and there is no DI container:
 

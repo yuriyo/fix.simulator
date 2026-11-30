@@ -26,7 +26,7 @@
     </properties>
 
     <dependencies>
-        <!-- QuickFIX/J core + FIX 4.4 dictionary -->
+        <!-- QuickFIX/J core + FIX 4.2 dictionary -->
         <dependency>
             <groupId>org.quickfixj</groupId>
             <artifactId>quickfixj-core</artifactId>

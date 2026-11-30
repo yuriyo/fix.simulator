@@ -4,7 +4,7 @@ import Pager, { usePersisted } from './Pager.jsx';
 
 const API = '/api';
 
-/** Human-readable FIX 4.4 message type names (tag 35 values). */
+/** Human-readable FIX 4.2 message type names (tag 35 values). */
 const MSG_TYPE_NAMES = {
   '0': 'Heartbeat', '1': 'Test Request', '2': 'Resend Request',
   '3': 'Reject', '4': 'Sequence Reset', '5': 'Logout',
