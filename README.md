@@ -3,7 +3,7 @@
 A test exchange for FIX clients. It accepts FIX 4.2 connections over TCP, matches orders in an in-memory order book, and replies with execution reports. Use it to test trading clients without a real exchange.
 
 - **Language and libraries:** Java 17, QuickFIX/J 2.3.1, Javalin (admin API), React (admin UI).
-- **Protocol:** FIX **4.2** (`BeginString=FIX.4.2`). Older notes that say FIX 4.4 are wrong.
+- **Protocol:** FIX **4.2** (`BeginString=FIX.4.2`).
 - **State:** Orders and trades live in memory and are lost on restart. FIX session sequence numbers are kept on disk, so a restarted simulator can resume sessions.
 
 ---
